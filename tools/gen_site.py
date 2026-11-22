@@ -33,6 +33,25 @@ def esc(value):
     return html.escape(str(value), quote=True)
 
 
+def plain(value):
+    """Strip ** from feed-sourced snippets, then escape.
+
+    Card blurbs are truncated, so emitting <strong> there could cut a tag in
+    half. Plain text is the safe form for previews.
+    """
+    return esc(str(value).replace("**", ""))
+
+
+def inline(text):
+    """Escape inline text, then render **bold** as <strong>.
+
+    Escaping happens first so a literal '<' can never reach the page, then the
+    only surviving markup is the one we emit ourselves.
+    """
+    e = esc(text)
+    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", e)
+
+
 def render_body(text):
     """Lightweight body renderer for section text.
 
@@ -52,9 +71,9 @@ def render_body(text):
         if line.startswith("- "):
             items = []
             while i < len(raw) and raw[i].strip().startswith("- "):
-                items.append(esc(raw[i].strip()[2:]))
+                items.append(raw[i].strip()[2:])
                 i += 1
-            out.append("<ul>" + "".join(f"<li>{it}</li>" for it in items) + "</ul>")
+            out.append("<ul>" + "".join(f"<li>{inline(it)}</li>" for it in items) + "</ul>")
             continue
         # Pipe table block: at least 2 consecutive lines containing '|'
         if "|" in line:
@@ -67,9 +86,9 @@ def render_body(text):
                 if all(set(r) <= set("-: ") for r in rows[1]):
                     rows.pop(1)
                 if rows:
-                    thead = "".join(f"<th>{esc(c)}</th>" for c in rows[0])
+                    thead = "".join(f"<th>{inline(c)}</th>" for c in rows[0])
                     trs = "".join(
-                        "<tr>" + "".join(f"<td>{esc(c)}</td>" for c in r) + "</tr>"
+                        "<tr>" + "".join(f"<td>{inline(c)}</td>" for c in r) + "</tr>"
                         for r in rows[1:]
                     )
                     out.append(
@@ -77,7 +96,7 @@ def render_body(text):
                         f"<tbody>{trs}</tbody></table>"
                     )
                     continue
-        out.append(f"<p>{esc(line)}</p>")
+        out.append(f"<p>{inline(line)}</p>")
         i += 1
     return "\n".join(out)
 
@@ -173,7 +192,7 @@ def render_game_page(game, site, all_games):
             + f'<div class="card-body">'
             f'<span class="card-tag tag-{esc(g["category"])}">{esc(g["category"])}</span>'
             f'<strong>{esc(g["title"])}</strong>'
-            f'<em>{esc(g.get("summary", ""))[:90]}</em>'
+            f'<em>{plain(g.get("summary", ""))[:90]}</em>'
             f'<span class="card-arrow">Play now →</span></div></a>'
             for g in rel
         )
@@ -204,7 +223,7 @@ def render_game_page(game, site, all_games):
   <article class="game-page">
     <nav class="crumbs"><a href="../index.html">Home</a><span class="sep">/</span><span>{esc(game['category'])}</span></nav>
     <h1>Play {esc(game['title'])} Online</h1>
-    <p class="lead">{esc(game.get('summary', ''))}</p>
+    <p class="lead">{plain(game.get('summary', ''))}</p>
 
     <div class="game-card">
       <div class="game-frame">
@@ -230,7 +249,134 @@ def render_game_page(game, site, all_games):
 """
 
 
-def render_index(site, all_games):
+def category_games(cat, all_games):
+    """Games belonging to a landing page (may aggregate several raw categories)."""
+    return [g for g in all_games if g["category"] in cat["include"]]
+
+
+def render_category_page(cat, site, all_games, all_cats):
+    """A category landing page: editorial copy + every game in that family.
+
+    One page can rank for a whole family of queries, which 62 thin game pages
+    cannot. Cards link down to the individual game pages, so this page also acts
+    as an internal linking hub.
+    """
+    games = category_games(cat, all_games)
+    canon = f"{site['domain']}/{cat['slug']}.html"
+    date = cat.get("date", datetime.date.today().isoformat())
+
+    blocks = [{
+        "@context": "https://schema.org",
+        "@type": "Article",
+        "headline": cat["h1"],
+        "description": cat["description"],
+        "url": canon,
+        "datePublished": date,
+        "dateModified": date,
+        "inLanguage": "en-US",
+    }]
+    if cat.get("faq"):
+        blocks.append({
+            "@context": "https://schema.org",
+            "@type": "FAQPage",
+            "mainEntity": [
+                {"@type": "Question", "name": f["q"],
+                 "acceptedAnswer": {"@type": "Answer", "text": f["a"]}}
+                for f in cat["faq"]
+            ],
+        })
+    jsonld = "\n".join(
+        f'<script type="application/ld+json">{json.dumps(b, ensure_ascii=False)}</script>'
+        for b in blocks
+    )
+
+    sections = "\n".join(
+        f'<section class="content-block">\n<h2>{esc(s["h2"])}</h2>\n{render_body(s["body"])}</section>'
+        for s in cat.get("sections", [])
+    )
+
+    cards = "\n".join(
+        f'<a class="card" href="games/{esc(g["slug"])}.html">'
+        + (f'<img class="card-thumb" src="{esc(g["thumbnail"])}" alt="{esc(g["title"])}" loading="lazy">'
+           if g.get("thumbnail") else "")
+        + f'<div class="card-body">'
+        f'<span class="card-tag tag-{esc(g["category"])}">{esc(g["category"])}</span>'
+        f'<strong>{esc(g["title"])}</strong>'
+        f'<em>{plain(g.get("summary", ""))[:110]}</em>'
+        f'<span class="card-arrow">Play now →</span></div></a>'
+        for g in games
+    )
+
+    faq_html = ""
+    if cat.get("faq"):
+        items = "\n".join(
+            f"<li class=\"faq-item\"><h3>{esc(f['q'])}</h3><p>{esc(f['a'])}</p></li>"
+            for f in cat["faq"]
+        )
+        faq_html = (
+            "<section class=\"content-block\">\n"
+            "<h2>Frequently Asked Questions</h2>\n"
+            f"<ul class=\"faq-list\">{items}</ul>\n</section>"
+        )
+
+    others = [c for c in all_cats if c["slug"] != cat["slug"]]
+    other_html = ""
+    if others:
+        links = "".join(
+            f'<a class="pill" href="{esc(c["slug"])}.html">{esc(c["name"])}'
+            f'<span class="pill-count">{len(category_games(c, all_games))}</span></a>'
+            for c in others
+        )
+        other_html = (
+            '<section class="picks">\n'
+            "<h2>Browse Other Categories</h2>\n"
+            f'<div class="hero-pills">{links}</div>\n</section>'
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(cat['title'])}</title>
+<meta name="description" content="{esc(cat['description'])}">
+<link rel="canonical" href="{esc(canon)}">
+<link rel="stylesheet" href="assets/style.css">
+{jsonld}
+</head>
+<body>
+<header class="site-header">
+  <a class="brand" href="index.html"><span class="logo">G</span>GameHub</a>
+  <a class="header-link" href="index.html">← All Games</a>
+</header>
+<main class="wrap">
+  <article class="game-page">
+    <nav class="crumbs"><a href="index.html">Home</a><span class="sep">/</span><span>{esc(cat['name'])}</span></nav>
+    <h1>{esc(cat['h1'])}</h1>
+    <p class="lead">{esc(cat['lead'])}</p>
+
+    <section class="cat-section">
+      <div class="section-head"><h2>All {len(games)} {esc(cat['name'])}</h2><span class="count">{len(games)}</span></div>
+      <div class="card-grid">{cards}</div>
+    </section>
+
+    <div class="content">
+{sections}
+{faq_html}
+    </div>
+  </article>
+{other_html}
+</main>
+<footer class="site-footer">
+  <p>© {datetime.date.today().year} {esc(site['name'])} · Free online games for fun · Game content © their respective platforms</p>
+</footer>
+</body>
+</html>
+"""
+
+
+def render_index(site, all_games, all_cats=None):
+    all_cats = all_cats or []
     categories = {}
     for g in all_games:
         categories.setdefault(g["category"], []).append(g)
@@ -271,6 +417,22 @@ def render_index(site, all_games):
                 f'<div class="card-grid">{"".join(cards)}</div>\n</section>'
             )
 
+    # ---- Category landing pages ----
+    landings_html = ""
+    if all_cats:
+        pills = "".join(
+            f'<a class="pill" href="{esc(c["slug"])}.html">{esc(c.get("name", c["slug"]))}'
+            f'<span class="pill-count">{len(category_games(c, all_games))}</span></a>'
+            for c in all_cats
+        )
+        landings_html = (
+            '<section class="picks">\n'
+            "<h2>Browse by Category</h2>\n"
+            '<p class="picks-sub">One page per family — the full list plus a guide to picking the '
+            'right title.</p>\n'
+            f'<div class="hero-pills">{pills}</div>\n</section>'
+        )
+
     blocks = []
     for cat, games in categories.items():
         cards = "\n".join(
@@ -280,7 +442,7 @@ def render_index(site, all_games):
             + f'<div class="card-body">'
             f'<span class="card-tag tag-{esc(g["category"])}">{esc(g["category"])}</span>'
             f'<strong>{esc(g["title"])}</strong>'
-            f'<em>{esc(g.get("summary", ""))[:100]}</em>'
+            f'<em>{plain(g.get("summary", ""))[:100]}</em>'
             f'<span class="card-arrow">Play now →</span></div></a>'
             for g in games
         )
@@ -342,6 +504,7 @@ def render_index(site, all_games):
 <main class="wrap">
   <p class="lead">{len(all_games)} games and counting — new titles added regularly.</p>
 {picks_html}
+{landings_html}
 {''.join(blocks)}
 {faq_html}
 </main>
@@ -353,7 +516,7 @@ def render_index(site, all_games):
 """
 
 
-def render_sitemap(site, all_games, today):
+def render_sitemap(site, all_games, today, all_cats=None):
     """lastmod must reflect the real modification date of each page.
 
     Stamping `today` on every URL makes Google treat the whole site as changed
@@ -361,6 +524,7 @@ def render_sitemap(site, all_games, today):
     handful of pages that actually changed. Each game carries its own `date`
     (bumped only when its content is edited); the homepage uses the newest one.
     """
+    all_cats = all_cats or []
     entries = []
     # The homepage must carry its own date: it only really changes when the card
     # list changes (games added/removed, names or picks edited). Folding a game's
@@ -368,6 +532,10 @@ def render_sitemap(site, all_games, today):
     # reintroduce the "whole site changed" signal we are avoiding.
     home_lastmod = site.get("date") or max(g.get("date", today) for g in all_games)
     entries.append((f"{site['domain']}/", home_lastmod, "1.0"))
+    entries += [
+        (f"{site['domain']}/{c['slug']}.html", c.get("date", today), "0.9")
+        for c in all_cats
+    ]
     entries += [
         (f"{site['domain']}/games/{g['slug']}.html", g.get("date", today), "0.8")
         for g in all_games
@@ -387,6 +555,7 @@ def main():
     data = load()
     site = data["site"]
     games = data["games"]
+    cats = data.get("categories", [])
 
     today = datetime.date.today().isoformat()
     for g in games:
@@ -402,20 +571,26 @@ def main():
             f.write(render_game_page(g, site, games))
         print(f"[gen] {path}")
 
+    for c in cats:
+        path = os.path.join(ROOT, f"{c['slug']}.html")
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(render_category_page(c, site, games, cats))
+        print(f"[gen] {path}")
+
     index_path = os.path.join(ROOT, "index.html")
     with open(index_path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(render_index(site, games))
+        f.write(render_index(site, games, cats))
     print(f"[gen] {index_path}")
 
     with open(os.path.join(ROOT, "sitemap.xml"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(render_sitemap(site, games, today))
+        f.write(render_sitemap(site, games, today, cats))
     print(f"[gen] {os.path.join(ROOT, 'sitemap.xml')}")
 
     with open(os.path.join(ROOT, "robots.txt"), "w", encoding="utf-8", newline="\n") as f:
         f.write("User-agent: *\nAllow: /\n\nSitemap: " + site["domain"] + "/sitemap.xml\n")
     print(f"[gen] {os.path.join(ROOT, 'robots.txt')}")
 
-    print(f"[gen] Done: {len(games)} games, {len(games) + 3} files generated")
+    print(f"[gen] Done: {len(games)} games, {len(cats)} category pages, {len(games) + len(cats) + 3} files generated")
 
 
 if __name__ == "__main__":
