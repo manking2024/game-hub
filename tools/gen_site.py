@@ -144,6 +144,24 @@ def schema_faq(game):
     }
 
 
+def schema_breadcrumb(game, site, cat):
+    """Home > category hub > game.
+
+    The breadcrumb is also the main internal link *into* each hub page: 62 game
+    pages pointing up beats 6 links from the homepage, which is what the hubs
+    had before and why Google took so long to pick them up.
+    """
+    items = [{"@type": "ListItem", "position": 1, "name": "Home",
+              "item": f"{site['domain']}/"}]
+    if cat:
+        items.append({"@type": "ListItem", "position": 2, "name": cat.get("name", cat["slug"]),
+                      "item": f"{site['domain']}/{cat['slug']}.html"})
+    items.append({"@type": "ListItem", "position": len(items) + 1, "name": game["title"],
+                  "item": f"{site['domain']}/games/{game['slug']}.html"})
+    return {"@context": "https://schema.org", "@type": "BreadcrumbList",
+            "itemListElement": items}
+
+
 # ---------- Page rendering ----------
 
 def related_games(game, all_games, n=3):
@@ -153,13 +171,16 @@ def related_games(game, all_games, n=3):
     return (same + others)[:n]
 
 
-def render_game_page(game, site, all_games):
+def render_game_page(game, site, all_games, all_cats=None):
     title = f"{game['title']} — Play Online Free"
     canon = f"{site['domain']}/games/{game['slug']}.html"
+    hub = cat_for_game(game, all_cats)
     blocks = [schema_article(game, site)]
     faq_schema = schema_faq(game)
     if faq_schema:
         blocks.append(faq_schema)
+    if hub:
+        blocks.append(schema_breadcrumb(game, site, hub))
     jsonld = "\n".join(
         f'<script type="application/ld+json">{json.dumps(b, ensure_ascii=False)}</script>'
         for b in blocks
@@ -202,6 +223,22 @@ def render_game_page(game, site, all_games):
             f"<div class=\"card-grid\">{cards}</div>\n</section>"
         )
 
+    if hub:
+        crumbs = (
+            f'<nav class="crumbs"><a href="../index.html">Home</a>'
+            f'<span class="sep">/</span>'
+            f'<a href="../{esc(hub["slug"])}.html">{esc(hub.get("name", hub["slug"]))}</a>'
+            f'<span class="sep">/</span><span>{esc(game["title"])}</span></nav>'
+        )
+        hub_cta = (
+            f'<p class="tip"><a href="../{esc(hub["slug"])}.html">← See all '
+            f'{len(category_games(hub, all_games))} free games in this category</a></p>'
+        )
+    else:
+        crumbs = (f'<nav class="crumbs"><a href="../index.html">Home</a>'
+                  f'<span class="sep">/</span><span>{esc(game["category"])}</span></nav>')
+        hub_cta = ""
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -221,7 +258,7 @@ def render_game_page(game, site, all_games):
 </header>
 <main class="wrap">
   <article class="game-page">
-    <nav class="crumbs"><a href="../index.html">Home</a><span class="sep">/</span><span>{esc(game['category'])}</span></nav>
+    {crumbs}
     <h1>Play {esc(game['title'])} Online</h1>
     <p class="lead">{plain(game.get('summary', ''))}</p>
 
@@ -238,6 +275,7 @@ def render_game_page(game, site, all_games):
 {sections}
 {faq_html}
     </div>
+{hub_cta}
   </article>
 {rel_html}
 </main>
@@ -252,6 +290,14 @@ def render_game_page(game, site, all_games):
 def category_games(cat, all_games):
     """Games belonging to a landing page (may aggregate several raw categories)."""
     return [g for g in all_games if g["category"] in cat["include"]]
+
+
+def cat_for_game(game, all_cats):
+    """The landing page a game belongs to (include lists may cover several raw cats)."""
+    for c in all_cats or []:
+        if game["category"] in c["include"]:
+            return c
+    return None
 
 
 def render_category_page(cat, site, all_games, all_cats):
@@ -568,7 +614,7 @@ def main():
     for g in games:
         path = os.path.join(games_dir, f"{g['slug']}.html")
         with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(render_game_page(g, site, games))
+            f.write(render_game_page(g, site, games, cats))
         print(f"[gen] {path}")
 
     for c in cats:
